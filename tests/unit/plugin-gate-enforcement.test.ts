@@ -5,17 +5,28 @@
  * verdict-less resumes unless the call carries a generated resolution verb;
  * structured {overall} verdicts are parsed like strings.
  */
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import * as fs from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { beforeEach, describe, expect, it } from "@jest/globals";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it, jest } from "@jest/globals";
+import type { ChainState } from "../../src/lib/types.js";
 
-import {
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const artifact = join("hooks", "lib", "_generated", "resolution-verbs.json");
+const bundled = join("node_modules", "claude-prompts", artifact);
+const missing = new Set<string>();
+
+// Only the missing-artifact case hides files. All reads use the real filesystem.
+jest.unstable_mockModule("node:fs", () => ({
+  ...fs,
+  existsSync: (path: fs.PathLike) => !missing.has(String(path)) && fs.existsSync(path),
+}));
+const {
   evaluateGateBlock,
   loadResolutionVerbs,
   resetVerbCache,
-} from "../../src/lib/gate-enforcement.js";
-import type { ChainState } from "../../src/lib/types.js";
+} = await import("../../src/lib/gate-enforcement.js");
 
 const PENDING: ChainState = {
   chain_id: "chain-x#1",
@@ -29,6 +40,20 @@ const PENDING: ChainState = {
 };
 
 describe("evaluateGateBlock", () => {
+  const originalWorkspace = process.env.MCP_WORKSPACE;
+
+  beforeEach(() => {
+    delete process.env.MCP_WORKSPACE;
+    resetVerbCache();
+  });
+
+  afterEach(() => {
+    missing.clear();
+    resetVerbCache();
+    if (originalWorkspace === undefined) delete process.env.MCP_WORKSPACE;
+    else process.env.MCP_WORKSPACE = originalWorkspace;
+  });
+
   it("passes when no gate is pending", () => {
     expect(evaluateGateBlock({ state: null })).toBeNull();
     expect(
@@ -79,16 +104,12 @@ describe("evaluateGateBlock", () => {
   });
 
   it("accepts a gate_action-carrying resume when verbs are loaded", () => {
-    resetVerbCache();
     // Simulate the generated contract by pointing MCP_WORKSPACE at a temp fixture.
-    const dir = mkdtempSync(join(tmpdir(), "verbs-"));
-    mkdirSync(join(dir, "hooks", "lib", "_generated"), { recursive: true });
-    writeFileSync(
-      join(dir, "hooks", "lib", "_generated", "resolution-verbs.json"),
-      JSON.stringify(["cancel", "gate_action", "gate_verdict"])
-    );
-    process.env.MCP_WORKSPACE = dir;
+    const dir = fs.mkdtempSync(join(tmpdir(), "verbs-"));
     try {
+      fs.mkdirSync(dirname(join(dir, artifact)), { recursive: true });
+      fs.writeFileSync(join(dir, artifact), JSON.stringify(["cancel", "gate_action", "gate_verdict"]));
+      process.env.MCP_WORKSPACE = dir;
       expect(loadResolutionVerbs()).toEqual(["cancel", "gate_action", "gate_verdict"]);
       expect(
         evaluateGateBlock({
@@ -97,19 +118,37 @@ describe("evaluateGateBlock", () => {
         })
       ).toBeNull();
     } finally {
-      delete process.env.MCP_WORKSPACE;
-      resetVerbCache();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
+  it("accepts a retry using the verbs shipped by claude-prompts without a workspace", () => {
+    const verbs = JSON.parse(fs.readFileSync(join(root, bundled), "utf8"));
+    expect(verbs).toEqual(["cancel", "gate_action", "gate_verdict"]);
+    expect(loadResolutionVerbs()).toEqual(verbs);
+    expect(
+      evaluateGateBlock({
+        state: PENDING,
+        inputArgs: { chain_id: "chain-x#1", gate_action: "retry" },
+      })
+    ).toBeNull();
+  });
+
   it("degrades to blocking when no verbs artifact resolves (fail-open)", () => {
-    resetVerbCache();
-    delete process.env.MCP_WORKSPACE;
+    missing.add(join(root, bundled));
+    missing.add(resolve(root, "..", bundled));
+    missing.add(join("/nonexistent-project-dir", bundled));
     expect(loadResolutionVerbs("/nonexistent-project-dir")).toEqual([]);
     const denial = evaluateGateBlock({
       state: PENDING,
       inputArgs: { chain_id: "chain-x#1" },
     });
     expect(denial).toContain("requires a response");
+    expect(
+      evaluateGateBlock({
+        state: PENDING,
+        inputArgs: { chain_id: "chain-x#1", gate_action: "retry" },
+      })
+    ).toContain("requires a response");
   });
 });
